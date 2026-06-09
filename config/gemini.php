@@ -15,7 +15,7 @@ return [
     | Default VEO Model
     |--------------------------------------------------------------------------
     */
-    'default_model' => env('GEMINI_VEO_MODEL', 'veo-2.0-generate-preview'),
+    'default_model' => env('GEMINI_VEO_MODEL', 'veo-3.0-fast-generate-001'),
 
     /*
     |--------------------------------------------------------------------------

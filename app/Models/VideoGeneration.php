@@ -59,7 +59,7 @@ class VideoGeneration extends Model
             return $this->video_url;
         }
         if ($this->video_path) {
-            return Storage::url($this->video_path);
+            return Storage::disk('public')->url($this->video_path);
         }
         return null;
     }
@@ -67,7 +67,7 @@ class VideoGeneration extends Model
     public function getThumbnailUrlAttribute(): ?string
     {
         if ($this->thumbnail_path) {
-            return Storage::url($this->thumbnail_path);
+            return Storage::disk('public')->url($this->thumbnail_path);
         }
         return null;
     }

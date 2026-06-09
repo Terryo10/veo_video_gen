@@ -42,9 +42,10 @@ class GenerationImage extends Model
         return Storage::url($this->path);
     }
 
-    public function getBase64Attribute(): string
+    public function getBase64Attribute(): ?string
     {
-        return base64_encode(Storage::get($this->path));
+        $contents = Storage::disk('public')->get($this->path);
+        return $contents ? base64_encode($contents) : null;
     }
 
     public function getFileSizeFormattedAttribute(): string

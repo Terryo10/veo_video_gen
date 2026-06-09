@@ -25,8 +25,8 @@ class VideoGenerator extends Component
     #[Validate('nullable|string|max:500')]
     public string $negativePrompt = '';
 
-    #[Validate('required|in:veo-2.0-generate-preview,veo-001')]
-    public string $model = 'veo-2.0-generate-preview';
+    #[Validate('required|in:veo-3.1-generate-preview,veo-3.1-fast-generate-preview,veo-3.1-lite-generate-preview,veo-3.0-generate-001,veo-3.0-fast-generate-001,veo-2.0-generate-001')]
+    public string $model = 'veo-3.0-fast-generate-001';
 
     #[Validate('required|in:5,8,15,30')]
     public int $durationSeconds = 8;

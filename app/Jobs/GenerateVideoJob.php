@@ -79,12 +79,18 @@ class GenerateVideoJob implements ShouldQueue
             ]);
 
         } catch (\Throwable $e) {
+            $detail = $e->getMessage()
+                . ' | ' . class_basename($e)
+                . ' in ' . basename($e->getFile()) . ':' . $e->getLine();
+
             Log::error('[GenerateVideoJob] Failed', [
-                'id'    => $this->generation->id,
-                'error' => $e->getMessage(),
+                'id'        => $this->generation->id,
+                'error'     => $e->getMessage(),
+                'exception' => $detail,
+                'trace'     => $e->getTraceAsString(),
             ]);
 
-            $this->generation->markFailed($e->getMessage());
+            $this->generation->markFailed($detail);
         }
     }
 }

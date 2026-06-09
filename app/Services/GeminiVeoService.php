@@ -21,31 +21,28 @@ class GeminiVeoService
     // ─── Video Generation ─────────────────────────────────────────────────────
 
     /**
-     * Submit a video generation request and return the long-running operation name.
+     * Submit a video generation request via predictLongRunning.
+     * Returns the operation name for polling.
      */
     public function generateVideo(VideoGeneration $generation): string
     {
         $payload = $this->buildPayload($generation);
+        $url     = "{$this->baseUrl}/models/{$generation->model}:predictLongRunning?key={$this->apiKey}";
 
-        Log::info('[GeminiVeo] Submitting generation request', [
+        Log::info('[GeminiVeo] Submitting predictLongRunning request', [
             'generation_id' => $generation->id,
             'model'         => $generation->model,
-            'endpoint'      => "{$this->baseUrl}/models/{$generation->model}:generateVideos",
+            'url'           => $url,
             'payload'       => $payload,
         ]);
 
         $response = Http::withoutVerifying()
             ->timeout(60)
-            ->contentType('application/json')
-            ->post(
-                "{$this->baseUrl}/models/{$generation->model}:generateVideos?key={$this->apiKey}",
-                $payload
-            );
+            ->post($url, $payload);
 
         Log::info('[GeminiVeo] Raw API response', [
             'generation_id' => $generation->id,
             'status'        => $response->status(),
-            'headers'       => $response->headers(),
             'body'          => $response->body(),
         ]);
 
@@ -53,13 +50,13 @@ class GeminiVeoService
 
         $data = $response->json();
 
+        // predictLongRunning returns { "name": "operations/abc..." }
         $operationName = data_get($data, 'name')
-            ?? data_get($data, 'operationName')
             ?? throw new \RuntimeException(
-                'No operation name in response. Full body: ' . $response->body()
+                'No operation name in response. Body: ' . $response->body()
             );
 
-        Log::info('[GeminiVeo] Generation submitted successfully', [
+        Log::info('[GeminiVeo] Operation started', [
             'generation_id'  => $generation->id,
             'operation_name' => $operationName,
         ]);
@@ -69,19 +66,21 @@ class GeminiVeoService
 
     /**
      * Poll a long-running operation.
-     * Returns null if still in progress, or the full data array when done.
+     * Returns null while still running, full data array when done.
      */
     public function pollOperation(string $operationName): ?array
     {
-        // The operation name comes back as e.g. "operations/xyz" — keep it as-is
+        // Operation name comes back as e.g. "operations/xyz" — use as-is
+        $url = "{$this->baseUrl}/{$operationName}?key={$this->apiKey}";
+
         $response = Http::withoutVerifying()
             ->timeout(30)
-            ->get("{$this->baseUrl}/{$operationName}?key={$this->apiKey}");
+            ->get($url);
 
         Log::debug('[GeminiVeo] Poll response', [
             'operation' => $operationName,
             'status'    => $response->status(),
-            'done'      => data_get($response->json(), 'done', false),
+            'body'      => $response->body(),
         ]);
 
         $this->throwIfError($response, 'pollOperation');
@@ -92,94 +91,104 @@ class GeminiVeoService
     }
 
     /**
-     * Download the generated video and store it in local disk.
+     * Extract the video from a completed operation and store it.
      * Returns the storage path.
      */
     public function downloadAndStoreVideo(array $operationData, VideoGeneration $generation): string
     {
-        Log::info('[GeminiVeo] Operation complete, extracting video', [
-            'generation_id' => $generation->id,
-            'response_keys' => array_keys($operationData['response'] ?? []),
+        Log::info('[GeminiVeo] Extracting video from completed operation', [
+            'generation_id'  => $generation->id,
+            'operation_keys' => array_keys($operationData),
+            'response'       => $operationData['response'] ?? null,
         ]);
 
-        // ── Try URI-based video first ──────────────────────────────────────
+        $dir = "videos/user_{$generation->user_id}";
+
+        // ── 1. Base64-encoded video (most common for Gemini API Veo) ──────────
+        $base64 = data_get($operationData, 'response.generateVideoResponse.generatedSamples.0.video.bytesBase64Encoded')
+            ?: data_get($operationData, 'response.generatedSamples.0.video.bytesBase64Encoded')
+            ?: data_get($operationData, 'response.videos.0.bytesBase64Encoded')
+            ?: data_get($operationData, 'generateVideoResponse.generatedSamples.0.video.bytesBase64Encoded');
+
+        if ($base64) {
+            $path = "{$dir}/{$generation->id}.mp4";
+            Storage::disk('public')->put($path, base64_decode($base64));
+            Log::info('[GeminiVeo] Stored video from base64', ['path' => $path]);
+            return $path;
+        }
+
+        // ── 2. URI-based video (GCS bucket link) ──────────────────────────────
         $uri = data_get($operationData, 'response.generateVideoResponse.generatedSamples.0.video.uri')
-            ?? data_get($operationData, 'response.generatedSamples.0.video.uri')
-            ?? data_get($operationData, 'response.videos.0.uri');
+            ?: data_get($operationData, 'response.generatedSamples.0.video.uri')
+            ?: data_get($operationData, 'response.videos.0.uri');
 
         if ($uri) {
-            $response = Http::withoutVerifying()
-                ->timeout(300)
-                ->get($uri . '?key=' . $this->apiKey); // GCS URIs need the key
+            // Append key for authenticated GCS download
+            $downloadUrl = str_contains($uri, '?') ? $uri . '&key=' . $this->apiKey : $uri . '?key=' . $this->apiKey;
+
+            $response = Http::withoutVerifying()->timeout(300)->get($downloadUrl);
 
             if ($response->failed()) {
-                // Try Bearer auth as fallback
-                $response = Http::withoutVerifying()
-                    ->timeout(300)
-                    ->withToken($this->apiKey)
-                    ->get($uri);
+                // Fallback: try Bearer auth
+                $response = Http::withoutVerifying()->timeout(300)->withToken($this->apiKey)->get($uri);
             }
 
             if ($response->successful()) {
-                $path = "videos/user_{$generation->user_id}/{$generation->id}.mp4";
-                Storage::put($path, $response->body());
-                Log::info('[GeminiVeo] Video stored from URI', ['path' => $path]);
+                $path = "{$dir}/{$generation->id}.mp4";
+                Storage::disk('public')->put($path, $response->body());
+                Log::info('[GeminiVeo] Stored video from URI', ['path' => $path]);
                 return $path;
             }
         }
 
-        // ── Try base64-encoded video ───────────────────────────────────────
-        $base64 = data_get($operationData, 'response.generateVideoResponse.generatedSamples.0.video.bytesBase64Encoded')
-            ?? data_get($operationData, 'response.generatedSamples.0.video.bytesBase64Encoded')
-            ?? data_get($operationData, 'response.videos.0.bytesBase64Encoded');
-
-        if ($base64) {
-            $path = "videos/user_{$generation->user_id}/{$generation->id}.mp4";
-            Storage::put($path, base64_decode($base64));
-            Log::info('[GeminiVeo] Video stored from base64', ['path' => $path]);
-            return $path;
-        }
-
-        Log::error('[GeminiVeo] Could not extract video from operation', [
+        // Dump full operation for debugging
+        Log::error('[GeminiVeo] Could not find video in operation response', [
             'operation_data' => $operationData,
         ]);
 
         throw new \RuntimeException(
-            'Could not extract video from completed operation. Check logs for full response.'
+            'Could not extract video from completed operation — see laravel.log for full response structure.'
         );
     }
 
     // ─── Payload Builder ──────────────────────────────────────────────────────
 
+    /**
+     * Build the predictLongRunning payload for Veo.
+     * Format: { instances: [{ prompt, image? }], parameters: { ... } }
+     */
     protected function buildPayload(VideoGeneration $generation): array
     {
-        // Gemini VEO API payload format
-        $payload = [
-            'prompt' => [
-                'text' => $generation->prompt,
-            ],
-            'generationConfig' => [
-                'numberOfVideos'  => 1,
-                'durationSeconds' => (int) $generation->duration_seconds,
-                'aspectRatio'     => $generation->aspect_ratio,
-                'resolution'      => $generation->resolution,
-            ],
-        ];
+        $instance = ['prompt' => $generation->prompt];
 
-        if ($generation->negative_prompt) {
-            $payload['generationConfig']['negativePrompt'] = $generation->negative_prompt;
-        }
-
-        // Reference image (first uploaded image)
+        // Attach reference image if present and readable
         $image = $generation->images()->first();
-        if ($image) {
-            $payload['prompt']['image'] = [
+        if ($image && $image->base64) {
+            $instance['image'] = [
                 'bytesBase64Encoded' => $image->base64,
                 'mimeType'           => $image->mime_type,
             ];
+            Log::info('[GeminiVeo] Attaching reference image', [
+                'image_id'   => $image->id,
+                'mime_type'  => $image->mime_type,
+                'base64_len' => strlen($image->base64),
+            ]);
         }
 
-        return $payload;
+        $parameters = [
+            'aspectRatio'     => $generation->aspect_ratio,
+            'durationSeconds' => (int) $generation->duration_seconds,
+            'sampleCount'     => 1,
+        ];
+
+        if ($generation->negative_prompt) {
+            $parameters['negativePrompt'] = $generation->negative_prompt;
+        }
+
+        return [
+            'instances'  => [$instance],
+            'parameters' => $parameters,
+        ];
     }
 
     // ─── Error Handling ───────────────────────────────────────────────────────
@@ -190,60 +199,42 @@ class GeminiVeoService
             return;
         }
 
-        // Try to extract a meaningful error message in order of preference
-        $message = data_get($response->json(), 'error.message')
-            ?? data_get($response->json(), 'error.status')
-            ?? data_get($response->json(), 'message')
-            ?? (strlen($response->body()) < 500 ? $response->body() : null)
-            ?? "HTTP {$response->status()} — see logs for full response";
+        $status = $response->status();
+        $body   = $response->body();
+        $json   = $response->json() ?? [];
+
+        $apiMessage = data_get($json, 'error.message')
+            ?: data_get($json, 'error.status')
+            ?: data_get($json, 'message')
+            ?: '';
+
+        $message = "HTTP {$status}";
+        if ($apiMessage) {
+            $message .= " — {$apiMessage}";
+        } elseif (strlen($body) > 0) {
+            $message .= ' — ' . substr(strip_tags($body), 0, 300);
+        }
 
         Log::error("[GeminiVeo] API error in {$context}", [
-            'http_status'  => $response->status(),
-            'error_message'=> $message,
-            'full_body'    => $response->body(),
+            'http_status' => $status,
+            'message'     => $message,
+            'body'        => $body,
         ]);
 
         throw new \RuntimeException("Gemini VEO API error ({$context}): {$message}");
     }
 
-    // ─── Diagnostics ──────────────────────────────────────────────────────────
-
-    /**
-     * Quick connectivity test — lists available models.
-     * Returns ['ok' => true] or ['ok' => false, 'error' => '...']
-     */
-    public function testConnection(): array
-    {
-        try {
-            $response = Http::withoutVerifying()
-                ->timeout(10)
-                ->get("{$this->baseUrl}/models?key={$this->apiKey}");
-
-            if ($response->successful()) {
-                $models = collect(data_get($response->json(), 'models', []))
-                    ->pluck('name')
-                    ->filter(fn($n) => str_contains($n, 'veo'))
-                    ->values()
-                    ->all();
-
-                return ['ok' => true, 'veo_models' => $models];
-            }
-
-            return [
-                'ok'    => false,
-                'error' => data_get($response->json(), 'error.message', $response->body()),
-                'status'=> $response->status(),
-            ];
-        } catch (\Throwable $e) {
-            return ['ok' => false, 'error' => $e->getMessage()];
-        }
-    }
+    // ─── Model List ───────────────────────────────────────────────────────────
 
     public function getAvailableModels(): array
     {
         return [
-            'veo-2.0-generate-preview' => 'Veo 2 (Preview)',
-            'veo-001'                  => 'Veo 1',
+            'veo-3.1-generate-preview'      => 'Veo 3.1 (Preview)',
+            'veo-3.1-fast-generate-preview' => 'Veo 3.1 Fast (Preview)',
+            'veo-3.1-lite-generate-preview' => 'Veo 3.1 Lite (Preview)',
+            'veo-3.0-generate-001'          => 'Veo 3.0',
+            'veo-3.0-fast-generate-001'     => 'Veo 3.0 Fast',
+            'veo-2.0-generate-001'          => 'Veo 2.0 (billing required)',
         ];
     }
 }

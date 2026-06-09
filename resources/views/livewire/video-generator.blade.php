@@ -241,7 +241,7 @@
             <div class="flex items-center justify-between px-5 py-3 border-b border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 flex-shrink-0">
                 <span class="text-xs font-medium text-zinc-500 uppercase tracking-widest">Preview</span>
                 @if($previewItem?->isCompleted() && $previewItem->video_path)
-                <a href="{{ Storage::url($previewItem->video_path) }}" download
+                <a href="{{ Storage::disk('public')->url($previewItem->video_path) }}" download
                     class="flex items-center gap-1.5 text-xs text-violet-600 dark:text-violet-400 hover:text-violet-500 dark:hover:text-violet-300 transition">
                     <svg class="size-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>
@@ -278,8 +278,11 @@
                 @elseif($previewItem?->isCompleted() && $previewItem->video_path)
                     <div class="w-full h-full flex flex-col gap-3 max-w-3xl mx-auto">
                         <video controls autoplay loop muted
+                            wire:key="preview-video-{{ $previewItem->id }}"
+                            x-data
+                            x-init="$el.load()"
                             class="w-full flex-1 min-h-0 rounded-xl object-contain bg-black"
-                            src="{{ Storage::url($previewItem->video_path) }}">
+                            src="{{ Storage::disk('public')->url($previewItem->video_path) }}">
                         </video>
                         <div class="flex-shrink-0 flex items-center gap-3 px-1">
                             <p class="text-sm text-zinc-700 dark:text-zinc-300 truncate flex-1">{{ $previewItem->display_title }}</p>
